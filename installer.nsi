@@ -61,6 +61,10 @@ Section
     ExecWait '"$INSTDIR\UploadService.exe" install'
     ExecWait '"$INSTDIR\UploadService.exe" start'
     ExecWait '"$SYSDIR\sc.exe" config Door2docUploader depend= dnscache'
+    ; restart the service when it stops because of an error, e.g. after a reboot when it starts before the
+    ; network or database is available; failureflag also covers stops with an error code, not only crashes
+    ExecWait '"$SYSDIR\sc.exe" failure Door2docUploader reset= 86400 actions= restart/60000/restart/60000/restart/300000'
+    ExecWait '"$SYSDIR\sc.exe" failureflag Door2docUploader 1'
 
 SectionEnd
 

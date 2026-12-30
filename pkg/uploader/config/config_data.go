@@ -47,8 +47,11 @@ func (v DataV1) ToV2() (DataV2, error) {
 	}, nil
 }
 
+// CurrentVersion is the version of the configuration format written by Save.
+const CurrentVersion = 2
+
 type DataV2 struct {
-	Version         int
+	Version         int               `json:"version"`
 	Username        string            `json:"username"`
 	Password        password.Password `json:"password"`
 	Proxy           string            `json:"proxy"`

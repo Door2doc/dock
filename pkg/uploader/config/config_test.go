@@ -1,13 +1,18 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -392,5 +397,141 @@ func TestConfigurationMarshal(t *testing.T) {
 				t.Errorf("Got == %#v, want %#v", got.data, want)
 			}
 		})
+	}
+}
+
+// A fresh install starts from NewConfiguration and is filled in through the web UI.
+// Saving and loading that configuration must keep every value (Door2doc/upload#43).
+func TestConfigurationRoundTripFromFreshInstall(t *testing.T) {
+	cfg := NewConfiguration()
+	cfg.SetCredentials("upload-user", "upload-password")
+	cfg.SetConnection(db.ConnectionData{Driver: "sqlserver", Host: "host", Database: "database", Username: "db-username", Password: "db-password"})
+	cfg.SetVisitorQuery("visitor")
+	cfg.SetAccessCredentials("web-user", "web-password")
+
+	bs, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := NewConfiguration()
+	if err := json.Unmarshal(bs, &got); err != nil {
+		t.Fatal(err)
+	}
+
+	want := cfg.data
+	want.Version = 2
+	if !reflect.DeepEqual(got.data, want) {
+		t.Errorf("after save and reload:\n got  %#v\n want %#v\n file %s", got.data, want, bs)
+	}
+}
+
+// testConfiguration returns a configuration as an administrator would fill it in through the web UI.
+func testConfiguration() *Configuration {
+	cfg := NewConfiguration()
+	cfg.SetCredentials("upload-user", "upload-password")
+	cfg.SetConnection(db.ConnectionData{Driver: "sqlserver", Host: "host", Database: "database", Username: "db-username", Password: "db-password"})
+	cfg.SetVisitorQuery("visitor")
+	return cfg
+}
+
+func TestReloadKeepsSettingsWrittenByVersion14(t *testing.T) {
+	// Written by Dock 1.4 after configuring a fresh installation through the web UI.
+	path := filepath.Join(t.TempDir(), config)
+	v14 := `{"Version":0,"username":"upload-user","password":"","proxy":"","database":{"Driver":"sqlserver","Host":"host","Port":"","Instance":"","Database":"database","Username":"db-username","Password":"","Params":""},"timeout":5000000000,"query":"visitor","radiologie":"","lab":"","consult":"","access_username":"","access_password":""}`
+	if err := os.WriteFile(path, []byte(v14), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := NewConfiguration()
+	if err := cfg.reloadFrom(path); err != nil {
+		t.Fatal(err)
+	}
+	if user, _ := cfg.Credentials(); user != "upload-user" || cfg.Connection().Host != "host" || cfg.VisitorQuery() != "visitor" {
+		t.Errorf("settings lost: %#v", cfg.data)
+	}
+}
+
+func TestSaveWritesCurrentVersion(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sub")
+	path := filepath.Join(dir, config)
+	cfg := testConfiguration()
+	// save twice: the second save replaces an existing file
+	for i := 0; i < 2; i++ {
+		if err := cfg.saveTo(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	data, err := readConfigFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data.Version != CurrentVersion || data.Username != "upload-user" {
+		t.Errorf("saved %#v", data)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 {
+		t.Errorf("expected only %s in the configuration folder, got %v", config, entries)
+	}
+}
+
+func TestReloadDamagedConfigFailsAndLeavesFile(t *testing.T) {
+	for name, contents := range map[string][]byte{
+		// what a power cut during the old truncate-then-write left behind
+		"zero-filled": make([]byte, 587),
+		"empty":       {},
+		"truncated":   []byte(`{"version": 2, "username": "upl`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), config)
+			if err := os.WriteFile(path, contents, 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			err := NewConfiguration().reloadFrom(path)
+			if err == nil || !strings.Contains(err.Error(), path) {
+				t.Fatalf("expected an error that names the file, got %v", err)
+			}
+			if bs, _ := os.ReadFile(path); !bytes.Equal(bs, contents) {
+				t.Error("damaged configuration file was changed")
+			}
+		})
+	}
+}
+
+func TestReloadWithoutFile(t *testing.T) {
+	cfg := NewConfiguration()
+	if err := cfg.reloadFrom(filepath.Join(t.TempDir(), config)); err != nil {
+		t.Fatal(err)
+	}
+	if user, _ := cfg.Credentials(); user != "" {
+		t.Errorf("expected an empty configuration, got user %q", user)
+	}
+}
+
+func TestConcurrentSavesLeaveLatestConfigurationOnDisk(t *testing.T) {
+	path := filepath.Join(t.TempDir(), config)
+	cfg := testConfiguration()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			cfg.SetVisitorQuery(fmt.Sprintf("query %d", i))
+			if err := cfg.saveTo(path); err != nil {
+				t.Error(err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	data, err := readConfigFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data.VisitorQuery != cfg.VisitorQuery() {
+		t.Errorf("disk holds %q, memory holds %q", data.VisitorQuery, cfg.VisitorQuery())
 	}
 }

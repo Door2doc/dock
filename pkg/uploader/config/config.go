@@ -6,16 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/door2doc/d2d-uploader/pkg/uploader/password"
 	"html/template"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/door2doc/d2d-uploader/pkg/uploader/db"
 	"github.com/door2doc/d2d-uploader/pkg/uploader/dlog"
+	"github.com/door2doc/d2d-uploader/pkg/uploader/password"
 	"github.com/door2doc/d2d-uploader/pkg/uploader/rest"
 	"github.com/shibukawa/configdir"
 )
@@ -80,6 +81,10 @@ func (v *ValidationResult) IsValid() bool {
 type Configuration struct {
 	mu sync.RWMutex
 
+	// held while the configuration is written to disk, so that overlapping saves cannot leave an older
+	// configuration on disk than the one in memory
+	saveMu sync.Mutex
+
 	// Set to true if the service should be active
 	active bool
 
@@ -93,6 +98,7 @@ func NewConfiguration() *Configuration {
 	return &Configuration{
 		active: true,
 		data: DataV2{
+			Version: CurrentVersion,
 			Timeout: 5 * time.Second,
 		},
 	}
@@ -220,7 +226,7 @@ func (c *Configuration) AccessCredentials() (username, password string) {
 
 func (c *Configuration) SetAccessCredentials(username, pwd string) {
 	c.mu.Lock()
-	c.mu.Unlock()
+	defer c.mu.Unlock()
 
 	if username == "" || pwd == "" {
 		username = ""
@@ -330,98 +336,201 @@ func (c *Configuration) Validate() *ValidationResult {
 	return c.validationResult
 }
 
-// Reload loads the configuration form a well-known location and updates the values accordingly.
-func (c *Configuration) Reload() error {
+// configPath returns the full path of the configuration file in the system configuration folder.
+func configPath() (string, error) {
 	folders := configDirs.QueryFolders(configdir.System)
 	if len(folders) == 0 {
+		return "", errors.New("failed to find configuration folder")
+	}
+	return filepath.Join(folders[0].Path, config), nil
+}
+
+// Reload loads the configuration from a well-known location and updates the values accordingly.
+// A missing configuration file is not an error: nothing has been configured yet.
+func (c *Configuration) Reload() error {
+	path, err := configPath()
+	if err != nil {
 		return nil
 	}
-	bs, err := folders[0].ReadFile(config)
+	return c.reloadFrom(path)
+}
+
+func (c *Configuration) reloadFrom(path string) error {
+	data, err := readConfigFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
-		return err
+		return fmt.Errorf("configuration file %s cannot be used: %w", path, err)
 	}
-	if err := json.Unmarshal(bs, &c); err != nil {
-		return err
-	}
+	c.setData(data)
 	return nil
+}
+
+// readConfigFile reads and parses a configuration file.
+func readConfigFile(path string) (DataV2, error) {
+	bs, err := os.ReadFile(path)
+	if err != nil {
+		return DataV2{}, err
+	}
+	return parseConfig(bs)
+}
+
+func (c *Configuration) setData(data DataV2) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.data = data
+	dlog.SetUsername(c.data.Username)
 }
 
 // Save stores the latest configuration values to a well-known location.
 func (c *Configuration) Save() error {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	path, err := configPath()
+	if err != nil {
+		return err
+	}
+	return c.saveTo(path)
+}
 
-	bs, err := json.MarshalIndent(c, "", "  ")
+func (c *Configuration) saveTo(path string) error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+
+	c.mu.RLock()
+	bs, err := c.marshalLocked("  ")
+	c.mu.RUnlock()
 	if err != nil {
 		return err
 	}
 
-	folders := configDirs.QueryFolders(configdir.System)
-	if len(folders) == 0 {
-		return errors.New("failed to find configuration folder")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return fmt.Errorf("while creating configuration folder: %w", err)
 	}
-	if err := folders[0].WriteFile(config, bs); err != nil {
+	if err := writeFileAtomic(path, bs); err != nil {
 		return fmt.Errorf("while writing configuration file: %w", err)
 	}
-	dlog.Info("Updated %s/%s", folders[0].Path, config)
+	dlog.Info("Updated %s", path)
 	return nil
+}
+
+// writeFileAtomic replaces the file at path with data so that, even after a crash or power loss,
+// the file holds either its old or its new contents and never a partly written or empty file.
+func writeFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		// no-op once the rename has succeeded
+		_ = os.Remove(tmp.Name())
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return renameWithRetry(tmp.Name(), path)
+}
+
+// renameRetryPeriod is how long renameWithRetry keeps trying.
+const renameRetryPeriod = 2 * time.Second
+
+// renameWithRetry renames a file, and keeps trying for a short while if that fails. On Windows a rename fails
+// as long as another process, such as a virus scanner or backup agent, has one of the files open.
+func renameWithRetry(from, to string) error {
+	deadline := time.Now().Add(renameRetryPeriod)
+	for {
+		err := os.Rename(from, to)
+		if err == nil || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// marshalLocked encodes the configuration in the current format. The caller must hold c.mu.
+func (c *Configuration) marshalLocked(indent string) ([]byte, error) {
+	data := c.data
+	data.Version = CurrentVersion
+	if indent == "" {
+		return json.Marshal(data)
+	}
+	return json.MarshalIndent(data, "", indent)
 }
 
 func (c *Configuration) MarshalJSON() ([]byte, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	return json.Marshal(c.data)
+	return c.marshalLocked("")
 }
 
 func (c *Configuration) UnmarshalJSON(v []byte) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	data, err := parseConfig(v)
+	if err != nil {
+		return err
+	}
+	c.setData(data)
+	return nil
+}
 
+// parseConfig parses a configuration file in any supported format and returns it in the current format.
+func parseConfig(v []byte) (DataV2, error) {
 	var detector struct {
-		Version int    `json:"version"`
-		DSN     string `json:"dsn"`
+		Version  int             `json:"version"`
+		DSN      string          `json:"dsn"`
+		Database json.RawMessage `json:"database"`
 	}
 
 	if err := json.Unmarshal(v, &detector); err != nil {
-		return err
+		return DataV2{}, err
 	}
 
 	version := detector.Version
-	if version == 0 && detector.DSN != "" {
+	switch {
+	case version == 0 && detector.DSN != "":
 		version = 1
+	case version == 0 && detector.Database != nil:
+		// Versions up to 1.4 wrote "Version": 0 when the configuration was created through the web interface
+		// on a fresh installation, so a file without a version but with version 2 contents is version 2.
+		version = 2
 	}
 
+	var data DataV2
 	switch version {
 	case 0:
 		// no data available
 	case 1:
 		var v1 DataV1
 		if err := json.Unmarshal(v, &v1); err != nil {
-			return err
+			return DataV2{}, err
 		}
 		var err error
-		c.data, err = v1.ToV2()
+		data, err = v1.ToV2()
 		if err != nil {
-			return err
+			return DataV2{}, err
 		}
 	case 2:
-		if err := json.Unmarshal(v, &c.data); err != nil {
-			return err
+		if err := json.Unmarshal(v, &data); err != nil {
+			return DataV2{}, err
 		}
 	default:
-		return fmt.Errorf("unsupported configuration version: %d", version)
+		return DataV2{}, fmt.Errorf("unsupported configuration version: %d", version)
 	}
 
-	if c.data.Timeout == 0 {
-		c.data.Timeout = 5 * time.Second
+	data.Version = CurrentVersion
+	if data.Timeout == 0 {
+		data.Timeout = 5 * time.Second
 	}
-	dlog.SetUsername(c.data.Username)
-
-	return nil
+	return data, nil
 }
 
 func (c *Configuration) checkConnection(ctx context.Context) (connErr error, credErr error) {

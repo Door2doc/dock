@@ -4,12 +4,15 @@ import (
 	"context"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -449,88 +452,86 @@ func TestReloadKeepsSettingsWrittenByVersion14(t *testing.T) {
 	}
 }
 
-func TestSaveWritesVersionAndBackup(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "sub", config)
-	if err := testConfiguration().saveTo(path); err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range []string{path, backupPath(path)} {
-		bs, err := os.ReadFile(p)
-		if err != nil {
+func TestSaveWritesCurrentVersion(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sub")
+	path := filepath.Join(dir, config)
+	cfg := testConfiguration()
+	// save twice: the second save replaces an existing file
+	for i := 0; i < 2; i++ {
+		if err := cfg.saveTo(path); err != nil {
 			t.Fatal(err)
 		}
-		var v struct {
-			Version int `json:"version"`
-		}
-		if err := json.Unmarshal(bs, &v); err != nil || v.Version != CurrentVersion {
-			t.Errorf("%s: version = %d (%v), want %d", p, v.Version, err, CurrentVersion)
-		}
 	}
-	matches, _ := filepath.Glob(filepath.Join(filepath.Dir(path), "*.tmp"))
-	if len(matches) > 0 {
-		t.Errorf("temporary files left behind: %v", matches)
+
+	data, err := readConfigFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data.Version != CurrentVersion || data.Username != "upload-user" {
+		t.Errorf("saved %#v", data)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 {
+		t.Errorf("expected only %s in the configuration folder, got %v", config, entries)
 	}
 }
 
-func TestReloadRestoresFromBackup(t *testing.T) {
-	for name, damage := range map[string]func(path string) error{
+func TestReloadDamagedConfigFailsAndLeavesFile(t *testing.T) {
+	for name, contents := range map[string][]byte{
 		// what a power cut during the old truncate-then-write left behind
-		"zero-filled": func(path string) error { return os.WriteFile(path, make([]byte, 587), 0644) },
-		"empty":       func(path string) error { return os.WriteFile(path, nil, 0644) },
-		"truncated":   func(path string) error { return os.WriteFile(path, []byte(`{"version": 2, "username": "upl`), 0644) },
-		"missing":     os.Remove,
+		"zero-filled": make([]byte, 587),
+		"empty":       {},
+		"truncated":   []byte(`{"version": 2, "username": "upl`),
 	} {
 		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-			path := filepath.Join(dir, config)
-			if err := testConfiguration().saveTo(path); err != nil {
-				t.Fatal(err)
-			}
-			if err := damage(path); err != nil {
+			path := filepath.Join(t.TempDir(), config)
+			if err := os.WriteFile(path, contents, 0644); err != nil {
 				t.Fatal(err)
 			}
 
-			cfg := NewConfiguration()
-			if err := cfg.reloadFrom(path); err != nil {
-				t.Fatal(err)
+			err := NewConfiguration().reloadFrom(path)
+			if err == nil || !strings.Contains(err.Error(), path) {
+				t.Fatalf("expected an error that names the file, got %v", err)
 			}
-			if user, _ := cfg.Credentials(); user != "upload-user" || cfg.VisitorQuery() != "visitor" {
-				t.Errorf("settings not restored: %#v", cfg.data)
-			}
-
-			// the configuration file itself is restored as well
-			if _, err := readConfigFile(path); err != nil {
-				t.Errorf("configuration file not restored: %v", err)
-			}
-			damaged, _ := filepath.Glob(path + ".damaged-*")
-			if wantDamaged := name != "missing"; (len(damaged) == 1) != wantDamaged {
-				t.Errorf("damaged copies = %v, want one: %t", damaged, wantDamaged)
+			if bs, _ := os.ReadFile(path); !bytes.Equal(bs, contents) {
+				t.Error("damaged configuration file was changed")
 			}
 		})
 	}
 }
 
-func TestReloadWithoutBackupLeavesDamagedFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), config)
-	zeros := make([]byte, 587)
-	if err := os.WriteFile(path, zeros, 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := NewConfiguration().reloadFrom(path); err == nil {
-		t.Fatal("expected an error for a damaged configuration without backup")
-	}
-	if bs, _ := os.ReadFile(path); !bytes.Equal(bs, zeros) {
-		t.Error("damaged configuration file was changed")
-	}
-}
-
-func TestReloadWithoutAnyFile(t *testing.T) {
+func TestReloadWithoutFile(t *testing.T) {
 	cfg := NewConfiguration()
 	if err := cfg.reloadFrom(filepath.Join(t.TempDir(), config)); err != nil {
 		t.Fatal(err)
 	}
 	if user, _ := cfg.Credentials(); user != "" {
 		t.Errorf("expected an empty configuration, got user %q", user)
+	}
+}
+
+func TestConcurrentSavesLeaveLatestConfigurationOnDisk(t *testing.T) {
+	path := filepath.Join(t.TempDir(), config)
+	cfg := testConfiguration()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			cfg.SetVisitorQuery(fmt.Sprintf("query %d", i))
+			if err := cfg.saveTo(path); err != nil {
+				t.Error(err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	data, err := readConfigFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data.VisitorQuery != cfg.VisitorQuery() {
+		t.Errorf("disk holds %q, memory holds %q", data.VisitorQuery, cfg.VisitorQuery())
 	}
 }

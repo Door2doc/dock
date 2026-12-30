@@ -130,8 +130,10 @@ func (s *Service) Stop(svc service.Service) error {
 
 	err := s.srv.Shutdown(ctx)
 	if err != nil {
-		dlog.Error("Failed to stop configuration server: %v", err)
-		return err
+		// Not a failure of the service: returning an error makes the process exit with an error code,
+		// and Windows would then restart a service that was stopped on purpose.
+		dlog.Info("Configuration server did not stop in time: %v", err)
+		return nil
 	}
 
 	dlog.Info("Configuration server stopped")

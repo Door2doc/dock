@@ -81,6 +81,10 @@ func (v *ValidationResult) IsValid() bool {
 type Configuration struct {
 	mu sync.RWMutex
 
+	// held while the configuration is written to disk, so that overlapping saves cannot leave an older
+	// configuration on disk than the one in memory
+	saveMu sync.Mutex
+
 	// Set to true if the service should be active
 	active bool
 
@@ -341,16 +345,8 @@ func configPath() (string, error) {
 	return filepath.Join(folders[0].Path, config), nil
 }
 
-// backupPath returns the path of the copy of the last configuration that was saved successfully.
-func backupPath(path string) string {
-	return path + ".bak"
-}
-
 // Reload loads the configuration from a well-known location and updates the values accordingly.
-//
-// If the configuration file is missing or cannot be read, the backup written by the last successful Save is
-// used instead. A damaged configuration file is then kept next to it, with a .damaged-<time> suffix, and
-// replaced by the backup.
+// A missing configuration file is not an error: nothing has been configured yet.
 func (c *Configuration) Reload() error {
 	path, err := configPath()
 	if err != nil {
@@ -361,32 +357,14 @@ func (c *Configuration) Reload() error {
 
 func (c *Configuration) reloadFrom(path string) error {
 	data, err := readConfigFile(path)
-	if err == nil {
-		c.setData(data)
-		return nil
-	}
-
-	backup, backupErr := readConfigFile(backupPath(path))
-	if backupErr != nil {
-		if os.IsNotExist(err) && os.IsNotExist(backupErr) {
-			// nothing has been configured yet
+	if err != nil {
+		if os.IsNotExist(err) {
 			return nil
 		}
-		return err
+		return fmt.Errorf("configuration file %s cannot be used: %w", path, err)
 	}
-
-	if !os.IsNotExist(err) {
-		damaged := fmt.Sprintf("%s.damaged-%s", path, time.Now().Format("20060102-150405"))
-		if renameErr := os.Rename(path, damaged); renameErr != nil {
-			return fmt.Errorf("while setting damaged configuration file %s aside: %w (damaged because: %v)", path, renameErr, err)
-		}
-		err = fmt.Errorf("%w; kept as %s", err, damaged)
-	}
-
-	// set the data first, so the error report below carries the customer's username
-	c.setData(backup)
-	dlog.Error("Configuration file %s could not be used (%v); restored it from %s", path, err, backupPath(path))
-	return c.saveTo(path)
+	c.setData(data)
+	return nil
 }
 
 // readConfigFile reads and parses a configuration file.
@@ -416,6 +394,9 @@ func (c *Configuration) Save() error {
 }
 
 func (c *Configuration) saveTo(path string) error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+
 	c.mu.RLock()
 	bs, err := c.marshalLocked("  ")
 	c.mu.RUnlock()
@@ -428,9 +409,6 @@ func (c *Configuration) saveTo(path string) error {
 	}
 	if err := writeFileAtomic(path, bs); err != nil {
 		return fmt.Errorf("while writing configuration file: %w", err)
-	}
-	if err := writeFileAtomic(backupPath(path), bs); err != nil {
-		return fmt.Errorf("while writing configuration backup: %w", err)
 	}
 	dlog.Info("Updated %s", path)
 	return nil
@@ -459,7 +437,23 @@ func writeFileAtomic(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	return renameWithRetry(tmp.Name(), path)
+}
+
+// renameRetryPeriod is how long renameWithRetry keeps trying.
+const renameRetryPeriod = 2 * time.Second
+
+// renameWithRetry renames a file, and keeps trying for a short while if that fails. On Windows a rename fails
+// as long as another process, such as a virus scanner or backup agent, has one of the files open.
+func renameWithRetry(from, to string) error {
+	deadline := time.Now().Add(renameRetryPeriod)
+	for {
+		err := os.Rename(from, to)
+		if err == nil || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // marshalLocked encodes the configuration in the current format. The caller must hold c.mu.

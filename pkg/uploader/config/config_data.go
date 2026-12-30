@@ -52,7 +52,7 @@ const CurrentVersion = 2
 
 type DataV2 struct {
 	Version         int               `json:"version"`
-	Username       string            `json:"username"`
+	Username        string            `json:"username"`
 	Password        password.Password `json:"password"`
 	Proxy           string            `json:"proxy"`
 	Connection      db.ConnectionData `json:"database"`

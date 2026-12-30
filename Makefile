@@ -16,20 +16,20 @@ endif
 	$(MAKE) clean
 	$(MAKE) Dock_$(VERSION).exe
 	$(MAKE) -C doc handleiding.pdf
+	cp doc/handleiding.pdf doc/Handleiding_Dock.pdf
 	gh release create $(VERSION) --prerelease --title "$(VERSION)" --notes ""
-	gh release upload $(VERSION) "Dock_$(VERSION).exe#Windows installer" "doc/handleiding.pdf#Handleiding"
+	gh release upload $(VERSION) "Dock_$(VERSION).exe#Windows installer" doc/Handleiding_Dock.pdf
 
 installer: Dock_$(VERSION).exe
 
 Dock_$(VERSION).exe: d2d-upload_windows_amd64.exe installer.nsi
 	sync
-	-docker run -it -w /app -v "$(shell pwd)":/app hp41/nsis:3.01-1 -DVERSION=$(VERSION) installer.nsi
-	docker run -it -w /app -v "$(shell pwd)":/app hp41/nsis:3.01-1 -DVERSION=$(VERSION) installer.nsi
+	-MSYS_NO_PATHCONV=1 docker run --rm -w /app -v "$(CURDIR)":/app hp41/nsis:3.01-1 -DVERSION=$(VERSION) installer.nsi
+	MSYS_NO_PATHCONV=1 docker run --rm -w /app -v "$(CURDIR)":/app hp41/nsis:3.01-1 -DVERSION=$(VERSION) installer.nsi
 	mv _installer.exe $@
 
 
 d2d-upload_windows_amd64.exe:	$(SOURCES)
-	$(MAKE) generate
 	GOOS=windows GOARCH=amd64 go build -o $@ -ldflags '-X "main.GitCommit=$(COMMIT)" -X "main.Version=$(VERSION)" -X "main.Built=$(NOW)"' ./cmd/d2d-upload
 
 .PHONY:	clean
@@ -42,11 +42,12 @@ test:
 
 
 $(ESC):
-	go get -u github.com/mjibson/esc
-	git restore go.mod go.sum
+	go install github.com/mjibson/esc@latest
 
 
 
+# Regenerates the embedded web assets. Only needed after changing pkg/uploader/assets/resources;
+# the result is committed. Run it on a checkout with LF line endings.
 .PHONY:	generate
 generate:	$(ESC)
 	$(ESC) -o pkg/uploader/assets/assets.go -pkg assets -prefix pkg/uploader/assets/resources pkg/uploader/assets/resources

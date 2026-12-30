@@ -7,6 +7,6 @@ STD_OPTS = \
 	-t latex
 
 %.pdf:	%.md *.png
-	docker run --rm -v `pwd`:/source jagregory/pandoc $(STD_OPTS) \
+	MSYS_NO_PATHCONV=1 docker run --rm -v "$(CURDIR)":/source jagregory/pandoc $(STD_OPTS) \
 		$< \
 		-o $@

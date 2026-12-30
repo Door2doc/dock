@@ -82,7 +82,15 @@ Foutmeldingen worden naar de Windows event log gestuurd, en kunnen worden gemoni
 
 ## Configuratie
 
-Het configuratiebestand is te vinden in `C:\ProgramData\Door2doc`.
+Het configuratiebestand is:
+
+    C:\ProgramData\door2doc\Upload Service\door2doc.json
+
+De map `ProgramData` is standaard verborgen in de Verkenner; plak het pad in de adresbalk om hem te openen.
+
+Naast het configuratiebestand staat een reservekopie, `door2doc.json.bak`. Als het configuratiebestand ontbreekt of onleesbaar is, herstelt de service het automatisch vanuit deze kopie. Een onleesbaar bestand wordt daarbij bewaard als `door2doc.json.damaged-<datum>-<tijd>`.
+
+Wilt u de configuratie volledig wissen, stop dan de service en verwijder zowel `door2doc.json` als `door2doc.json.bak`.
      
 
 ## Beveiliging
